@@ -17,7 +17,7 @@ for args in (["-m","pip","check"],["-m","unittest"],["monitor.py","--self-test"]
 
 src=out/"LocalGuard-Source.zip"
 binary=out/"LocalGuard-Windows-x64.zip"
-files="""README.md .gitignore LocalGuard.cmd setup.cmd Test.cmd requirements.txt LocalGuard.ico
+files="""LICENSE README.md .gitignore LocalGuard.cmd setup.cmd Test.cmd requirements.txt LocalGuard.ico
 monitor.py dashboard.py settings_ui.py ports.py display_ports.py test_monitor.py
 tools/build.cmd tools/release.py tools/使用说明.txt""".split()
 with zipfile.ZipFile(src,"w",zipfile.ZIP_DEFLATED) as z:
@@ -32,6 +32,7 @@ with zipfile.ZipFile(binary,"w",zipfile.ZIP_DEFLATED) as z:
                 raise ValueError(rel)
             z.write(path,"LocalGuard/"+rel.as_posix())
     z.write("tools/使用说明.txt","LocalGuard/使用说明.txt")
+    z.write("LICENSE","LocalGuard/LICENSE")
     z.write("Test.cmd","LocalGuard/Test.cmd")
     for dep in Path("requirements.txt").read_text().splitlines():
         pkg=distribution(dep.split("==")[0])
