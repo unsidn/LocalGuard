@@ -1,0 +1,9 @@
+.venv/
+__pycache__/
+events.db*
+vendor/
+local-archive/
+build/
+dist/
+release/
+*.spec
