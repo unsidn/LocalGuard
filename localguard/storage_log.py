@@ -1,6 +1,8 @@
 """Watch mounted USB volumes without opening user files or changing audit policy."""
 from datetime import datetime
 import os
+import ctypes as c
+from localguard import device_info as info_api
 import struct
 import threading
 import time
@@ -24,7 +26,7 @@ def volumes():
         root = chr(65+i)+":\\"
         if not mask & (1<<i) or root[:2] == os.environ.get("SystemDrive","C:").upper():
             continue
-        if wf.GetDriveType(root) not in (2,3):
+        if info_api.deferred(root) or wf.GetDriveType(root) not in (2,3):
             continue
         try:
             disk=wf.CreateFile("\\\\.\\"+root[:2],0,7,None,3,0,None)
@@ -41,6 +43,22 @@ def volumes():
     return result
 
 
+# CM_NOTIFY_FILTER_TYPE_DEVICEHANDLE. The union also holds WCHAR InstanceId[200].
+class _Target(c.Union):
+    _fields_=[("handle",c.c_void_p),("instance",c.c_wchar*200)]
+
+
+class _Filter(c.Structure):
+    _fields_=[("size",c.c_uint32),("flags",c.c_uint32),("kind",c.c_uint32),
+              ("reserved",c.c_uint32),("target",_Target)]
+
+
+_Callback=c.WINFUNCTYPE(c.c_uint32,c.c_void_p,c.c_void_p,c.c_uint32,c.c_void_p,c.c_uint32)
+_cancel=c.WinDLL("kernel32").CancelIoEx
+_cancel.argtypes=(c.c_void_p,c.c_void_p)
+QUERY_REMOVE, QUERY_FAILED, REMOVE_PENDING, REMOVED = range(2,6)
+
+
 class Watch:
     def __init__(self,root):
         self.root=root
@@ -48,31 +66,77 @@ class Watch:
         self.ov=pywintypes.OVERLAPPED()
         self.ov.hEvent=we.CreateEvent(None,True,False,None)
         self.handle=wf.CreateFile(root,1,7,None,3,wc.FILE_FLAG_BACKUP_SEMANTICS|wc.FILE_FLAG_OVERLAPPED,None)
+        self.lock=threading.Lock()
+        self.registration=c.c_void_p()
+        self.callback=_Callback(self.notify)
+        self.pending=False
+        self.logged_release=False
+        self.removing=False
+        self.final=[]
+        spec=_Filter(size=c.sizeof(_Filter),kind=1)
+        spec.target.handle=int(self.handle)
         try:
-            self.arm()
+            with self.lock:
+                rc=info_api.cm.CM_Register_Notification(c.byref(spec),None,self.callback,c.byref(self.registration))
+                if rc:
+                    raise OSError(f"无法注册安全弹出通知 ({rc})")
+                self.arm()
         except Exception:
-            self.handle.Close()
+            self.close()
             raise
+
+    def notify(self,registration,context,action,data,size):
+        if action in (QUERY_REMOVE,REMOVE_PENDING,REMOVED):
+            info_api.defer_probes(self.root)
+            with self.lock:
+                self.removing=True
+                self.release()
+        elif action==QUERY_FAILED:
+            info_api.defer_probes(self.root,0)
+        return 0
+
+    def release(self):
+        if self.handle is None:
+            return
+        try:
+            if self.pending:
+                # Notification arrives on a different thread from ReadDirectoryChangesW.
+                _cancel(int(self.handle),None)
+                try:
+                    size=wf.GetOverlappedResult(self.handle,self.ov,True)
+                    if size:
+                        self.final=wf.FILE_NOTIFY_INFORMATION(self.buffer,size)
+                except ERRORS:
+                    pass
+        finally:
+            self.handle.Close()
+            self.handle=None
 
     def arm(self):
         we.ResetEvent(self.ov.hEvent)
         wf.ReadDirectoryChangesW(self.handle,self.buffer,True,FILTER,self.ov)
+        self.pending=True
 
     def read(self):
-        if we.WaitForSingleObject(self.ov.hEvent,0)!=0:
-            return []
-        size=wf.GetOverlappedResult(self.handle,self.ov,False)
-        changes=wf.FILE_NOTIFY_INFORMATION(self.buffer,size) if size else [(0,"")]
-        self.arm()
-        return changes
+        with self.lock:
+            if self.handle is None:
+                changes,self.final=self.final,[]
+                return changes
+            if we.WaitForSingleObject(self.ov.hEvent,0)!=0:
+                return []
+            size=wf.GetOverlappedResult(self.handle,self.ov,False)
+            self.pending=False
+            changes=wf.FILE_NOTIFY_INFORMATION(self.buffer,size) if size else [(0,"")]
+            self.arm()
+            return changes
 
     def close(self):
-        try:
-            wf.CancelIo(self.handle)
-            wf.GetOverlappedResult(self.handle,self.ov,True)
-        except ERRORS:
-            pass
-        self.handle.Close()
+        with self.lock:
+            self.release()
+        # Unregister waits for callbacks. Never call it inside notify or under lock.
+        if self.registration.value:
+            info_api.cm.CM_Unregister_Notification(self.registration)
+            self.registration=c.c_void_p()
 
 
 def file_rows(root,changes):
@@ -162,8 +226,10 @@ class StorageMonitor(QThread):
                 if now>=scan_at or self.wake.is_set():
                     self.wake.clear()
                     scan_at=now+1
-                    current=volumes()
+                    current={} if self.pause.is_set() else volumes()
                     for root in list(roots):
+                        if not self.pause.is_set() and info_api.deferred(root):
+                            continue
                         if current.get(root)!=roots[root] or self.pause.is_set():
                             if root in watchers:
                                 watch=watchers.pop(root)
@@ -180,8 +246,15 @@ class StorageMonitor(QThread):
                     else:
                         self.released.clear()
                         for root,info in current.items():
+                            if info_api.deferred(root):
+                                continue
                             fresh=root not in roots
                             roots[root]=info
+                            if root in watchers and watchers[root].removing:
+                                old=watchers.pop(root)
+                                old.close()
+                                for args in file_rows(root,old.read()):
+                                    add(root,*args)
                             if root not in watchers:
                                 try:
                                     watchers[root]=Watch(root)
@@ -191,11 +264,14 @@ class StorageMonitor(QThread):
                                         add(root,"监听失败",detail=str(exc))
                 for root,watch in list(watchers.items()):
                     try:
+                        if watch.removing and not watch.logged_release:
+                            watch.logged_release=True
+                            add(root,"释放监听",detail="系统请求移除设备")
                         for args in file_rows(root,watch.read()):
                             add(root,*args)
                     except ERRORS as exc:
                         add(root,"监听中断",detail=str(exc))
-                        watchers.pop(root).close()
+                        watchers.pop(root,watch).close()
                 if sub is not None:
                     try:
                         for record in evt.EvtNext(sub,128,0,0) or ():
@@ -210,7 +286,9 @@ class StorageMonitor(QThread):
                     except (ValueError,ET.ParseError,AttributeError):
                         for root in roots:
                             add(root,"审计解析失败")
-                state="磁盘控制中 · 暂停监听" if self.pause.is_set() else f"USB 卷 {len(watchers)}/{len(roots)}"
+                state="磁盘控制中 · 暂停监听" if self.pause.is_set() else f"USB 卷 {sum(not w.removing for w in watchers.values())}/{len(roots)}"
+                if any(w.removing for w in watchers.values()):
+                    state+=" · 正在释放设备"
                 state+=" · "+("已订阅系统审计" if sub is not None else "无系统审计权限或未启用")
                 if rows or last!=state:
                     self.batch.emit(rows,state)

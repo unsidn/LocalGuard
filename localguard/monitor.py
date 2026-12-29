@@ -466,7 +466,7 @@ def main():
         os.environ["QT_QPA_PLATFORM"]="offscreen"
     app=QApplication(sys.argv)
     app.setApplicationName("LocalGuard")
-    app.setApplicationVersion("1.2.0-beta")
+    app.setApplicationVersion("1.2.1-beta")
     app.setWindowIcon(QIcon(str(Path(__file__).resolve().parents[1]/"assets"/"LocalGuard.ico")))
     app.setStyle("Fusion")
     app.setQuitOnLastWindowClosed(False)

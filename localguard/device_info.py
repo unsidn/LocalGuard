@@ -2,6 +2,7 @@
 import ctypes as c
 from uuid import UUID
 import struct
+import time
 import shutil
 import win32file as wf
 import win32api
@@ -9,6 +10,20 @@ import pywintypes
 
 cm = c.WinDLL("cfgmgr32")
 U = c.c_uint32
+
+
+_probe_after={}
+
+
+def defer_probes(root,seconds=6):
+    _probe_after[root]=time.monotonic()+seconds
+
+
+def deferred(root=None):
+    now=time.monotonic()
+    if root is None:
+        return any(t>now for t in _probe_after.copy().values())
+    return _probe_after.get(root,0)>now
 
 
 class USBScan(dict):
@@ -67,6 +82,8 @@ def disk_paths(nodes):
 
 
 def volume_details(nodes):
+    if deferred():
+        return []
     numbers=set()
     for path in disk_paths(nodes):
         try:
@@ -80,6 +97,8 @@ def volume_details(nodes):
     result=[]
     mask=wf.GetLogicalDrives()
     for i in range(26):
+        if deferred():
+            break
         if not mask & (1<<i):
             continue
         root=chr(65+i)+":\\"

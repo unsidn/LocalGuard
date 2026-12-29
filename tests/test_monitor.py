@@ -578,3 +578,50 @@ class ProfileTests(unittest.TestCase):
             self.assertEqual(root.child(0).text(0),"Mouse")
         with patch.object(m.profiles.QDialog,"exec",inspect):
             self.panel.profiles()
+
+class SafeRemovalTests(unittest.TestCase):
+    def test_cross_thread_release_and_cancelled_eject(self):
+        from localguard import storage_log as s
+        with tempfile.TemporaryDirectory() as folder:
+            watch=s.Watch(folder)
+            try:
+                (Path(folder)/"last.txt").write_text("last")
+                self.assertEqual(s.we.WaitForSingleObject(watch.ov.hEvent,2000),0)
+                t=s.threading.Thread(target=watch.callback,args=(None,None,s.QUERY_REMOVE,None,0))
+                t.start()
+                t.join(2)
+                self.assertFalse(t.is_alive())
+                self.assertIsNone(watch.handle)
+                self.assertIn((1,"last.txt"),list(watch.read()))
+                self.assertEqual(watch.read(),[])
+                self.assertTrue(s.info_api.deferred(folder))
+                with patch.object(s.info_api,"disk_paths") as probe:
+                    self.assertEqual(s.info_api.volume_details(["test"]),[])
+                    probe.assert_not_called()
+                watch.callback(None,None,s.QUERY_FAILED,None,0)
+                self.assertFalse(s.info_api.deferred(folder))
+            finally:
+                watch.close()
+                watch.close()
+                s.info_api.defer_probes(folder,0)
+
+    def test_pending_read_cancelled_from_another_thread(self):
+        from localguard import storage_log as s
+        with tempfile.TemporaryDirectory() as folder:
+            watch=s.Watch(folder)
+            try:
+                t=s.threading.Thread(target=watch.callback,args=(None,None,s.REMOVE_PENDING,None,0))
+                t.start()
+                t.join(2)
+                self.assertFalse(t.is_alive())
+                self.assertIsNone(watch.handle)
+                self.assertTrue(watch.removing)
+            finally:
+                watch.close()
+                s.info_api.defer_probes(folder,0)
+
+    def test_no_watch_if_notification_fails(self):
+        from localguard import storage_log as s
+        with tempfile.TemporaryDirectory() as folder, patch.object(s.info_api.cm,"CM_Register_Notification",return_value=1):
+            with self.assertRaises(OSError):
+                s.Watch(folder)

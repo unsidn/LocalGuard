@@ -9,7 +9,7 @@ from importlib.metadata import distribution
 
 root=Path(__file__).resolve().parents[1]
 os.chdir(root)
-out=root/"release"/"v1.2.0-beta"
+out=root/"release"/"v1.2.1-beta"
 out.mkdir(exist_ok=True,parents=True)
 dist=root/"dist"/"LocalGuard"
 for args in (["-m","pip","check"],["-m","unittest"],["monitor.py","--self-test"]):

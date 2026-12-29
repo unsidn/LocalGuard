@@ -186,7 +186,7 @@ class Overlay(QLabel):
 class Dashboard(QWidget):
     def build(self):
         self.assets=QTemporaryDir()
-        self.setWindowTitle("LocalGuard  ·  v1.2.0-beta")
+        self.setWindowTitle("LocalGuard  ·  v1.2.1-beta")
         self.setMinimumSize(850,615)
         self.resize(1120,min(780,QApplication.primaryScreen().availableGeometry().height()-55))
         layout = QVBoxLayout(self)
