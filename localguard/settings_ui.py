@@ -3,9 +3,9 @@ from PySide6.QtCore import Qt, QTimer, QSignalBlocker
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (QDialog, QGridLayout, QButtonGroup, QVBoxLayout, QFormLayout, QWidget, QTabWidget,
     QGraphicsOpacityEffect, QCheckBox, QSpinBox, QComboBox, QColorDialog, QMessageBox)
-from dashboard import button, label, row, icon
+from localguard.dashboard import button, label, row, icon
 
-DEFAULTS = dict(size=14, ink="", muted="", background="", sound=True)
+DEFAULTS = dict(size=14, ink="", muted="", background="", sound=True, popup=True, quiet=False, notice_seconds=12)
 
 
 def contrast(a,b):
@@ -54,7 +54,7 @@ class Settings(QDialog):
         self.preview.setAlignment(Qt.AlignCenter)
         ui.addRow(self.preview)
         self.sound=QCheckBox("设备插拔提示音")
-        ui.addRow(self.sound)
+
         bar=self.page("悬浮条","dock-top")
         for key,name in [("visible","显示悬浮条"),("passthrough","鼠标穿透"),("top","始终置顶"),("locked","锁定位置"),("transparent","透明背景")]:
             self.flags[key]=QCheckBox(name)
@@ -85,6 +85,16 @@ class Settings(QDialog):
         bar.addRow(self.position_label,grid)
         bar.addRow(label("关闭鼠标穿透并解除锁定后，可拖动至自定义位置。","muted"))
         bar.setVerticalSpacing(7)
+        alerts=self.page("通知提醒","bell-outline")
+        self.popup=QCheckBox("显示陌生设备和黑名单弹窗")
+        self.quiet=QCheckBox("免打扰（暂停弹窗和提示音）")
+        alerts.addRow(self.popup)
+        self.duration=self.spin(alerts,"显示时长",0,120," 秒")
+        self.duration.setSpecialValueText("手动关闭")
+        alerts.addRow(self.sound)
+        alerts.addRow(self.quiet)
+        alerts.addRow(label("鼠标移入时暂停计时，移出后重新计时。","muted"))
+        alerts.addRow(label("关闭通知不影响监控、历史记录和悬浮条提醒。","muted"))
         layout.addLayout(row(button("恢复默认",lambda:self.load(True)),None,
                              button("取消",self.reject),button("保存设置",self.accept,"primary")))
         self.load(False)
@@ -148,6 +158,9 @@ class Settings(QDialog):
             self.colors[k]=cfg[k] or self.colors[k]
         for key,w in self.flags.items():
             w.setChecked(not o["bg"] if key=="transparent" else o[key])
+        self.popup.setChecked(cfg["popup"])
+        self.quiet.setChecked(cfg["quiet"])
+        self.duration.setValue(cfg["notice_seconds"])
         self.sound.setChecked(True if reset else p.sound.isChecked())
         self.size.setValue(cfg["size"])
         self.bar_size.setValue(o["size"])
@@ -205,6 +218,7 @@ class Settings(QDialog):
         if not self.readable():
             return
         ui={k:c[k] for k in self.base()}
+        ui.update(popup=self.popup.isChecked(),quiet=self.quiet.isChecked(),notice_seconds=self.duration.value())
         ui.update(size=self.size.value(),sound=self.sound.isChecked())
         if (dark,c["accent"],ui)!=(p.dark,p.accent,p.ui):
             p.ui=ui
@@ -239,6 +253,9 @@ class Settings(QDialog):
         self.repaint_timer.stop()
         self.preview_theme()
         p.save_ui()
+        p.notice.sync()
+        if p.notice.current:
+            p.notice.display()
         with p.db:
             p.db.execute("INSERT OR REPLACE INTO appearance VALUES(1,?,?)",(dark,c["accent"]))
         p.overlay.save()

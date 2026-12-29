@@ -3,6 +3,8 @@ from PySide6.QtGui import QColor, QBrush, QFont, QIcon
 from PySide6.QtWidgets import *
 import qtawesome as qa
 import json
+from localguard.usb_devices import describe
+from localguard.disk_control import eligible
 from pathlib import Path
 from functools import lru_cache
 from qtawesome.iconic_font import IconicFont
@@ -150,9 +152,9 @@ class Overlay(QLabel):
 
     def stats(self,count,day,unknown,failed):
         totals = dict(self.db.execute("SELECT action,count(*) FROM events WHERE time>=? AND time<? GROUP BY action",(day,day+" 24:00:00")))
-        status = ("重试中 " if failed else "") + (f"陌生 {unknown}" if unknown else "")
+        status = ("重试中 " if failed else "") + (f"待关注 {unknown}" if unknown else "")
         color = "#ff923a" if status else "#17bd86"
-        n = totals.get("接入",0)+totals.get("陌生接入",0)
+        n = sum(totals.get(k,0) for k in ("接入","陌生接入","黑名单接入"))
         self.setText(f"连接信号 <b>{count}</b>　│　今日接入 <b>{n}</b>　│　移除 <b>{totals.get('移除',0)}</b>　│　监控 <b style='color:{color}'>{status or '正常'}</b>")
         if self.drag is None:
             self.fit()
@@ -184,7 +186,7 @@ class Overlay(QLabel):
 class Dashboard(QWidget):
     def build(self):
         self.assets=QTemporaryDir()
-        self.setWindowTitle("LocalGuard")
+        self.setWindowTitle("LocalGuard  ·  v1.2.0-beta")
         self.setMinimumSize(850,615)
         self.resize(1120,min(780,QApplication.primaryScreen().availableGeometry().height()-55))
         layout = QVBoxLayout(self)
@@ -213,17 +215,29 @@ class Dashboard(QWidget):
         layout.addWidget(band)
         self.badge=label()
         self.sound=QCheckBox("插拔提示音")
-        from settings_ui import DEFAULTS
+        from localguard.settings_ui import DEFAULTS
         rec=self.db.execute("SELECT value FROM preferences WHERE name='ui'").fetchone()
         self.ui=DEFAULTS | (json.loads(rec[0]) if rec else {})
         self.sound.setChecked(self.ui["sound"])
         self.sound.toggled.connect(self.save_ui)
         self.export_btn=button("导出 CSV",self.export)
-        self.live=table(["设备名称","接口","信任状态","操作"],[0,200,195,165])
+        self.search=QLineEdit()
+        self.search.setPlaceholderText("搜索设备、接口、时间")
+        self.search.setClearButtonEnabled(True)
+        self.search.setMaximumWidth(220)
+        self.filter=QComboBox()
+        self.filter.addItems(["全部事件","接入","移除","陌生接入","黑名单接入","规则日志","存储日志"])
+        self.page=0
+        self.previous=button("‹",lambda:self.turn(-1),"link")
+        self.next_page=button("›",lambda:self.turn(1),"link")
+        self.page_count=label()
+        self.search.textChanged.connect(lambda:self.turn(0))
+        self.filter.currentIndexChanged.connect(lambda:self.turn(0))
+        self.live=table(["设备名称","厂商","设备类型","接口","信任状态","操作"],[0,115,120,90,120,244])
         self.history=table(["时间","事件","设备","接口"],[190,170,0,190])
         for title,items,t in [
-            ("当前连接",[self.badge,None,button("信任名单",self.list_trusted)],self.live),
-            ("插拔记录",[None,self.sound,self.export_btn],self.history)]:
+            ("当前连接",[self.badge,None,button("设备档案与拓扑",self.profiles),button("备份",self.backup),button("信任与黑名单",self.list_trusted)],self.live),
+            ("记录",[self.search,self.filter,self.previous,self.page_count,self.next_page,None,self.sound,self.export_btn],self.history)]:
             card=QFrame(objectName="card")
             col=QVBoxLayout(card)
             col.setContentsMargins(14,9,14,8)
@@ -231,9 +245,11 @@ class Dashboard(QWidget):
             col.addWidget(t)
             layout.addWidget(card,1)
             t.cellDoubleClicked.connect(lambda r,c,target=t:self.details(target,r))
+        self.coverage=label("检测存储卷…","muted")
+        self.coverage.setToolTip("文件变更只覆盖带盘符的 USB 卷。读取、执行与拒绝访问依赖 Windows 生成并允许读取安全事件。")
         self.clock=label()
         self.reload_icon=label()
-        layout.addLayout(row(self.reload_icon,label("每 2 秒刷新","muted"),None,self.clock))
+        layout.addLayout(row(self.reload_icon,label("事件监听  ·  每 2 秒复查","muted"),None,self.coverage,None,self.clock))
         self.tray=QSystemTrayIcon(self)
         self.tray.setToolTip("LocalGuard · 端口监控")
         self.overlay=Overlay(self)
@@ -276,7 +292,7 @@ class Dashboard(QWidget):
             self.db.execute("INSERT OR REPLACE INTO preferences VALUES('ui',?)",(json.dumps(self.ui),))
 
     def appearance(self,tab=0):
-        from settings_ui import Settings
+        from localguard.settings_ui import Settings
         dialog=Settings(self,tab)
         dialog.exec()
         dialog.deleteLater()
@@ -300,7 +316,7 @@ class Dashboard(QWidget):
         light=(299*c.red()+587*c.green()+114*c.blue())>150000
         contrast="#101825" if light else "white"
         link=accent if light==bool(dark) else (c.lighter(175).name() if dark else c.darker(210).name())
-        from settings_ui import contrast as ratio
+        from localguard.settings_ui import contrast as ratio
         if min(ratio(link,card),ratio(link,bg))<3:
             link=ink
         self.link=link
@@ -316,7 +332,7 @@ class Dashboard(QWidget):
             QTabWidget::pane {{background:{card};border:1px solid {edge};border-radius:8px}}
             QTabBar::tab {{padding:9px 18px;background:{band};border-bottom:2px solid {edge}}}
             QTabBar::tab:selected {{background:{card};color:{link};border-bottom:2px solid {link}}}
-            QComboBox,QSpinBox,QComboBox QAbstractItemView {{background:{card};color:{ink};padding:5px;border:1px solid {edge};border-radius:5px}}
+            QLineEdit,QComboBox,QSpinBox,QComboBox QAbstractItemView {{background:{card};color:{ink};padding:5px;border:1px solid {edge};border-radius:5px}}
             QFrame#line {{background:{edge};min-width:1px;max-width:1px}}
             QLabel#heading {{font-size:{size+12}px;font-weight:700}}
             QLabel#section {{font-size:{size+5}px;font-weight:700}}
@@ -331,6 +347,9 @@ class Dashboard(QWidget):
             QPushButton:hover:!checked,QMenu::item:selected {{background:{band}}}
             QMenu::item {{padding:7px 28px}}
             QHeaderView::section {{background:{band};padding:6px 10px;border:none;font-weight:600}}
+            QTreeWidget {{background:{card};border:1px solid {edge}}}
+            QTreeWidget::item {{padding:5px}}
+            QTreeWidget::item:selected {{color:{ink};background:{band}}}
             QTableWidget {{background:{card};border:none;outline:0}}
             QTableWidget::item:selected {{color:{ink}}}
             QTableWidget::item {{border-bottom:1px solid {edge}}}
@@ -405,17 +424,17 @@ class Dashboard(QWidget):
 
     def chip(self,t,r,c,text):
         w=label(text)
-        colors={"接入":(self.ok,self.green),"已信任":(self.ok,self.green),
-                "本次信任":(self.link,self.blue),"陌生":(self.warn,self.pale),
+        colors={"已禁用":("#bb2233","#ffe1e6"),"未确认":(self.warn,self.pale),"接入":(self.ok,self.green),"已信任":(self.ok,self.green),
+                "仅告警":("#cc243b","#ffe1e6"),"黑名单":("#cc243b","#ffe1e6"),"黑名单接入":("#cc243b","#ffe1e6"),"限时信任":(self.link,self.blue),"本次信任":(self.link,self.blue),"陌生":(self.warn,self.pale),
                 "陌生接入":(self.warn,self.pale)}
         self.pill(w,*colors.get(text,(self.muted,self.band)))
         if text=="陌生": self.pill(w,self.warn,"#66451b" if self.dark else "#ffe7ae")
         self.inline(t,r,c,w)
 
     def render_live(self):
-        self.unknown={k for k in self.old if self.trust_state(k)=="陌生"}
+        self.unknown={k for k in self.old if self.trust_state(k) in ("陌生","黑名单")}
         self.badge.setVisible(bool(self.unknown))
-        self.badge.setText(f"{len(self.unknown)} 个陌生设备")
+        self.badge.setText(f"{len(self.unknown)} 个待关注设备")
         self.pill(self.badge,self.warn,self.pale)
         t=self.live
         t.setRowCount(0)
@@ -424,15 +443,21 @@ class Dashboard(QWidget):
         for r,(key,(name,kind)) in enumerate(sorted(self.old.items())):
             state=self.trust_state(key)
             self.live_rows.append((name,kind,state,key))
+            name=self.aliases.get(key) or name
             port="耳机" if key.startswith("JACK:") else kind.split(" · ")[0]
+            vendor,category=describe(kind)
             glyph={"耳机":"headphones","以太网":"ethernet","供电":"power-plug-outline"}.get(port,"monitor")
             if port in ("USB","Type-C"):
                 glyph="usb-flash-drive-outline" if "storage" in kind.lower() else "usb"
-                if "鼠标" in name or "mouse" in name.lower():
+                if "鼠标" in category or "鼠标" in name or "mouse" in name.lower():
                     glyph="mouse"
-            for col,text in enumerate([name,port,"","—" if state=="默认信任" else ""]):
+                elif "键盘" in category:
+                    glyph="keyboard-outline"
+                elif "存储" in category:
+                    glyph="usb-flash-drive-outline"
+            for col,text in enumerate([name,vendor,category,port,"","—" if state=="默认信任" else ""]):
                 self.cell(t,r,col,text,key in self.unknown,glyph if col==0 and key not in self.unknown else None)
-                if key in self.unknown and col in (0,1):
+                if key in self.unknown and col<4:
                     t.item(r,col).setText("")
                     line=label(text)
                     if col==0:
@@ -444,15 +469,68 @@ class Dashboard(QWidget):
                         container.layout().insertWidget(1,label(name))
                         container.layout().activate()
                     container.setAttribute(Qt.WA_TransparentForMouseEvents)
-            self.chip(t,r,2,state)
+            if key in self.restricted:
+                self.chip(t,r,4,self.disk_status.get(key,"待核实"))
+                btn=button("恢复访问",lambda checked=False,k=key:self.disk_action(k),"link")
+                btn.setEnabled(key not in self.tasks)
+                self.inline(t,r,5,btn)
+                continue
+            self.chip(t,r,4,"仅告警" if state=="黑名单" and eligible(key,self.old[key]) else state)
             if state!="默认信任":
                 approve=state=="陌生"
-                btn=button("信任设备" if approve else "撤销信任",
+                btn=button("信任设备" if approve else "撤销规则",
                            lambda checked=False,k=key:self.decision(k),"primary" if approve else "link")
-                self.inline(t,r,3,btn)
+                self.inline(t,r,5,btn)
+                if state=="黑名单":
+                    btn.setText("移出黑名单")
+                    if eligible(key,self.old[key]):
+                        deny=button("禁止访问",lambda checked=False,k=key:self.disk_action(k),"link")
+                        deny.setStyleSheet("color:#dc4141")
+                        t.cellWidget(r,5).layout().insertWidget(1,deny)
+                elif self.identifiable(key):
+                    block=button("加入黑名单",lambda checked=False,k=key:self.confirm_blacklist(k),"link")
+                    block.setStyleSheet(f"color:{self.warn}")
+                    block.setToolTip("替换现有规则，再次接入时告警，不禁用设备")
+                    t.cellWidget(r,5).layout().insertWidget(1,block)
+
+    def turn(self,delta):
+        self.page=max(0,self.page+delta) if delta else 0
+        self.refresh()
 
     def refresh(self):
-        self.logs=self.db.execute("SELECT * FROM events ORDER BY rowid DESC LIMIT 500").fetchall()
+        action=self.filter.currentText()
+        audit=action=="规则日志"
+        source="audit" if audit else "events"
+        columns="time,action,name,'规则',device" if audit else "*"
+        files=action=="存储日志"
+        if files:
+            source="file_events"
+            columns="time,action,path,root||' '||volume,serial||char(10)||destination||char(10)||detail"
+        self.history.setHorizontalHeaderLabels(["时间","操作","文件路径","存储卷"] if files else ["时间","事件","设备","接口"])
+        self.history.setColumnWidth(0,218 if files else 190)
+        self.search.setPlaceholderText("路径、卷标、进程" if files else "设备、接口、时间")
+        self.export_btn.setToolTip("导出全部"+("存储日志" if files else "规则日志" if audit else "插拔记录")+"，不受搜索条件限制")
+        query=" FROM "+source
+        conditions=[]
+        args=[]
+        if self.search.text():
+            fields="time||action||name||device" if audit else "time||action||name||device||kind"
+            if files:
+                fields="time||action||path||destination||root||volume||serial||detail"
+            conditions.append(f"instr(lower({fields}),lower(?))>0")
+            args.append(self.search.text())
+        if not audit and not files and self.filter.currentIndex():
+            conditions.append("action=?")
+            args.append(action)
+        if conditions:
+            query+=" WHERE "+" AND ".join(conditions)
+        count=self.db.execute("SELECT count(*)"+query,args).fetchone()[0]
+        pages=max(1,(count+49)//50)
+        self.page=min(self.page,pages-1)
+        self.previous.setEnabled(self.page>0)
+        self.next_page.setEnabled(self.page+1<pages)
+        self.page_count.setText(f"{self.page+1}/{pages}")
+        self.logs=self.db.execute("SELECT "+columns+query+" ORDER BY rowid DESC LIMIT 50 OFFSET ?",[*args,self.page*50]).fetchall()
         t=self.history
         t.setRowCount(0)
         t.setRowCount(len(self.logs))
@@ -461,10 +539,29 @@ class Dashboard(QWidget):
                 self.cell(t,r,c,text)
             self.chip(t,r,1,action)
 
+    def profiles(self):
+        from localguard.profiles import topology
+        topology(self)
+
     def details(self,t,r):
+        if t==self.live:
+            from localguard.profiles import edit
+            edit(self,self.live_rows[r][-1])
+            return
         record=(self.logs if t==self.history else self.live_rows)[r]
         box=QMessageBox(self)
         box.setTextFormat(Qt.PlainText)
         box.setWindowTitle("设备详情")
-        box.setText("\n\n".join(record))
+        if t==self.history and self.filter.currentText()=="存储日志":
+            serial,destination,detail=record[4].split("\n",2)
+            box.setWindowTitle("存储操作详情")
+            box.setText("\n\n".join(x for x in [*record[:4],"卷序列号 "+serial,destination,detail] if x))
+            box.exec()
+            return
+        kind=record[3] if t==self.history else record[1]
+        vendor,category=describe(kind)
+        extra=f"设备类型　{category}\n厂商　{vendor}"
+        if "厂商=" in kind:
+            extra+="\n厂商和产品名来自 USB 描述符，可能与零售品牌不同。"
+        box.setText("\n\n".join([*record,extra]))
         box.exec()

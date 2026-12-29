@@ -1,4 +1,5 @@
 import ctypes as c
+import struct
 import winreg as reg
 from uuid import UUID
 
@@ -71,7 +72,39 @@ def headphones():
     return found
 
 
-def connector(node):
+def usb_strings(handle, index, hardware):
+    # USB_DESCRIPTOR_REQUEST, followed by the descriptor returned by the hub.
+    def descriptor(kind, number=0, language=0):
+        buf = c.create_string_buffer(12 + 255)
+        struct.pack_into("<IBBHHH", buf, 0, index, 128, 6, kind*256+number, language, 255)
+        size = U()
+        if not kernel.DeviceIoControl(handle, 0x220410, buf, len(buf), buf, len(buf),
+                                      c.byref(size), None):
+            return b""
+        data = buf.raw[12:size.value]
+        if len(data)<2 or data[1]!=kind or not 2<=data[0]<=len(data):
+            return b""
+        return data[:data[0]]
+
+    device = descriptor(1)
+    if len(device)<18:
+        return "", "", ""
+    vid,pid = struct.unpack_from("<HH", device, 8)
+    if f"VID_{vid:04X}&PID_{pid:04X}" not in hardware.upper():
+        return "", "", ""
+    langs = descriptor(3)
+    lang = int.from_bytes(langs[2:4], "little") or 0x409
+
+    def string(i):
+        if not i:
+            return ""
+        raw = descriptor(3, i, lang)[2:].decode("utf-16-le","replace")
+        return " ".join("".join(x for x in raw if x.isprintable()).split()).replace("·","-")[:96]
+
+    return string(device[14]),string(device[15]),string(device[16])
+
+
+def usb_info(node, hardware):
     # Query the parent USB hub about this downstream port.
     cm = c.windll.cfgmgr32
     parent, index, length = U(), U(), U(4)
@@ -83,16 +116,17 @@ def connector(node):
             or cm.CM_Get_DevNode_Registry_PropertyW(node, 29, None, c.byref(index), c.byref(length), 0)
             or cm.CM_Get_Device_Interface_ListW(hub, name, paths, len(paths), 0, 0)
             or not paths.value):
-        return "USB"
+        return "USB", "", "", ""
     kernel.CreateFileW.restype = c.c_void_p
     handle = c.c_void_p(kernel.CreateFileW(paths.value, 0, 3, None, 3, 0, None))
     if handle.value == c.c_void_p(-1).value:
-        return "USB"
+        return "USB", "", "", ""
     try:
         buf = (U*512)(index.value)
+        manufacturer, product, serial = usb_strings(handle,index.value,hardware)
         if kernel.DeviceIoControl(handle, 0x220458, buf, c.sizeof(buf), buf, c.sizeof(buf),
                                   c.byref(length), None) and length.value >= 12 and buf[2] & 8:
-            return "Type-C"
-        return "USB"
+            return "Type-C", manufacturer, product, serial
+        return "USB", manufacturer, product, serial
     finally:
         kernel.CloseHandle(handle)

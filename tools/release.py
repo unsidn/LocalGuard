@@ -9,17 +9,18 @@ from importlib.metadata import distribution
 
 root=Path(__file__).resolve().parents[1]
 os.chdir(root)
-out=root/"release"
-out.mkdir(exist_ok=True)
+out=root/"release"/"v1.2.0-beta"
+out.mkdir(exist_ok=True,parents=True)
 dist=root/"dist"/"LocalGuard"
 for args in (["-m","pip","check"],["-m","unittest"],["monitor.py","--self-test"]):
     subprocess.run([sys.executable,*args],check=True)
 
 src=out/"LocalGuard-Source.zip"
 binary=out/"LocalGuard-Windows-x64.zip"
-files="""LICENSE README.md .gitignore LocalGuard.cmd setup.cmd Test.cmd requirements.txt LocalGuard.ico
-monitor.py dashboard.py settings_ui.py ports.py display_ports.py test_monitor.py
-tools/build.cmd tools/release.py tools/使用说明.txt""".split()
+files="""LICENSE README.md .gitignore LocalGuard.cmd setup.cmd Test.cmd requirements.txt assets/LocalGuard.ico
+monitor.py tests/__init__.py tests/test_monitor.py
+localguard/__init__.py localguard/dashboard.py localguard/device_info.py localguard/disk_control.py localguard/display_ports.py localguard/monitor.py localguard/notifications.py localguard/ports.py localguard/profiles.py localguard/runtime_service.py localguard/settings_ui.py localguard/storage.py localguard/storage_log.py localguard/usb_devices.py
+tools/build.cmd tools/release.py docs/使用说明.txt""".split()
 with zipfile.ZipFile(src,"w",zipfile.ZIP_DEFLATED) as z:
     for name in files:
         z.write(name,"LocalGuard/"+name)
@@ -31,7 +32,7 @@ with zipfile.ZipFile(binary,"w",zipfile.ZIP_DEFLATED) as z:
             if (rel.parts[0]!="_internal" and rel.name!="LocalGuard.exe") or ".db" in path.name.lower():
                 raise ValueError(rel)
             z.write(path,"LocalGuard/"+rel.as_posix())
-    z.write("tools/使用说明.txt","LocalGuard/使用说明.txt")
+    z.write("docs/使用说明.txt","LocalGuard/使用说明.txt")
     z.write("LICENSE","LocalGuard/LICENSE")
     z.write("Test.cmd","LocalGuard/Test.cmd")
     for dep in Path("requirements.txt").read_text().splitlines():
